@@ -1,30 +1,10 @@
-"""
-FastAPI бэкенд для гибридной рекомендательной системы фильмов.
+"""Cinematch. Учебная версия для отдельной копии проекта 7e0371b."""
 
-Структура проекта:
-  movie_rec_backend/
-  ├── main.py              ← этот файл
-  ├── requirements.txt
-  └── movie_rec_artifacts/  ← папка с артефактами из ноутбука
-      ├── movies_data.parquet
-      ├── embeddings_norm.npy
-      ├── collab_vectors.npy
-      ├── common_movies.npy
-      ├── hybrid_index.faiss
-      ├── tmdb_to_data_idx.json
-      ├── tmdb_to_common_idx.json
-      └── cold_start.json
-
-Запуск:
-  pip install -r requirements.txt
-  uvicorn main:app --reload
-"""
-
-from fastapi import FastAPI, HTTPException, Depends, status
+from fastapi import FastAPI, Query, HTTPException, Depends, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
-from typing import Optional
+from typing import Annotated
 import numpy as np
 import faiss
 import pandas as pd
@@ -66,6 +46,15 @@ with open(f"{ARTIFACTS_DIR}/cold_start.json") as f:
     cold_start_movies = json.load(f)
 
 COLLAB_DIM = collab_vectors.shape[1]
+# Порядок строк в FAISS совпадает с common_movies, а не обязательно с data.
+if hybrid_index.ntotal != len(common_movies):
+    raise ValueError("Размеры индекса и списка фильмов не совпадают")
+_catalog = data.loc[common_movies, ["id", "vote_average"]]
+INDEX_IDS = _catalog["id"].to_numpy(dtype=np.int64, copy=True)
+INDEX_RATINGS = (_catalog["vote_average"].to_numpy(dtype=np.float64) - 6.0) / 4.0
+INDEX_IDS.setflags(write=False)
+INDEX_RATINGS.setflags(write=False)
+del _catalog
 print(f"✅ Загружено {len(data)} фильмов, гибридный индекс: {hybrid_index.ntotal} векторов")
 
 # ─────────────────────────────────────────────
@@ -160,38 +149,31 @@ def recommend_hybrid_rerank(
         query = np.hstack([query_text_vec * alpha, np.zeros(COLLAB_DIM)])
     query = query.astype("float32").reshape(1, -1)
 
-    distances, indices = hybrid_index.search(query, initial_k)
-
-    candidates = []
-    for i, pos in enumerate(indices[0]):
-        data_idx = common_movies[pos]
-        tmdb_id = int(data.loc[data_idx, "id"])
-        if exclude_ids and tmdb_id in exclude_ids:
-            continue
-        row = data.loc[data_idx]
-        candidates.append(
-            {
-                "tmdb_id": tmdb_id,
-                "data_idx": data_idx,
-                "vote_average": float(row["vote_average"]),
-                "hybrid_dist": float(distances[0][i]),
-            }
+    if k <= 0 or initial_k <= 0 or hybrid_index.ntotal == 0:
+        return []
+    distances, indices = hybrid_index.search(query, min(initial_k, hybrid_index.ntotal))
+    positions = indices[0]
+    keep = positions >= 0  # FAISS возвращает -1, если соседей недостаточно.
+    if exclude_ids:
+        # Число обращений к множеству ограничено размером пула кандидатов.
+        keep &= np.fromiter(
+            (pos >= 0 and int(INDEX_IDS[pos]) not in exclude_ids for pos in positions),
+            count=positions.size, dtype=bool,
         )
-
-    df = pd.DataFrame(candidates)
-    if df.empty:
+    positions = positions[keep]
+    if not positions.size:
         return []
 
-    df["rating_norm"] = (df["vote_average"] - 6.0) / (10 - 6.0)
-
-    df["score"] = beta * df["hybrid_dist"] + (1 - beta) * df["rating_norm"]
-    df = df.sort_values("score", ascending=False).head(k)
-
+    similarities = distances[0, keep].astype(np.float64)
+    scores = beta * similarities + (1.0 - beta) * INDEX_RATINGS[positions]
+    # При равных баллах сохраняем порядок ближайших соседей FAISS.
+    order = np.argsort(-scores, kind="stable")[:k]
     result = []
-    for _, row in df.iterrows():
-        m = movie_to_dict(row["tmdb_id"], {"score": round(float(row["score"]), 4)})
-        if m:
-            result.append(m)
+    for i in order:
+        tmdb_id = int(INDEX_IDS[positions[i]])
+        movie = movie_to_dict(tmdb_id, {"score": round(float(scores[i]), 4)})
+        if movie is not None:
+            result.append(movie)
     return result
 
 
@@ -291,7 +273,7 @@ def get_movie(tmdb_id: int):
 
 
 @app.get("/movies/{tmdb_id}/similar")
-def similar_movies(tmdb_id: int, k: int = 10):
+def similar_movies(tmdb_id: int, k: Annotated[int, Query(ge=1, le=100)] = 10):
     """'Смотрите также' — похожие на этот фильм."""
     if tmdb_id not in tmdb_to_data_idx:
         raise HTTPException(404, "Фильм не найден")
@@ -402,11 +384,13 @@ def me(user=Depends(get_current_user)):
 
 import httpx
 
-TMDB_API_KEY = "2e22908422b7b1e77610fabea6b3275e"
+TMDB_API_KEY = os.getenv("TMDB_API_KEY")
 
 @app.get("/poster/{tmdb_id}")
 async def get_poster(tmdb_id: int):
     """Проксируем запрос к TMDB через бэкенд — решает проблему CORS на Safari."""
+    if not TMDB_API_KEY:
+        return {"poster_url": None}
     async with httpx.AsyncClient() as client:
         res = await client.get(
             f"https://api.themoviedb.org/3/movie/{tmdb_id}",
@@ -414,4 +398,4 @@ async def get_poster(tmdb_id: int):
         )
         data = res.json()
         poster = data.get("poster_path")
-        return {"poster_url": f"https://image.tmdb.org/t/p/w500{poster}" if poster else None}   
+        return {"poster_url": f"https://image.tmdb.org/t/p/w500{poster}" if poster else None}
